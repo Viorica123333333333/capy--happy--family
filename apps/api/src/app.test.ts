@@ -1,18 +1,223 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import request from "supertest";
 import express from "express";
-
-const { mockRegisterUser } = vi.hoisted(() => ({
-  mockRegisterUser: vi.fn(),
-}));
-
-vi.mock("./services/auth.service.js", () => ({
-  registerUser: mockRegisterUser,
-}));
-
 import app from "./app.js";
 import { AppError } from "./lib/app-error.js";
 import { createRateLimiter } from "./middleware/rate-limiter.js";
+
+const { mockRegisterUser, mockLoginUser, mockFindUnique, mockUpdateMany } =
+  vi.hoisted(() => ({
+    mockRegisterUser: vi.fn(),
+    mockLoginUser: vi.fn(),
+    mockFindUnique: vi.fn(),
+    mockUpdateMany: vi.fn(),
+  }));
+
+vi.mock("./services/auth.service.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("./services/auth.service.js")>();
+
+  return {
+    ...actual,
+    registerUser: mockRegisterUser,
+    loginUser: mockLoginUser,
+  };
+});
+
+vi.mock("./lib/prisma.js", () => ({
+  prisma: {
+    session: {
+      findUnique: mockFindUnique,
+      updateMany: mockUpdateMany,
+    },
+    $queryRaw: vi.fn(),
+  },
+}));
+
+describe("POST /api/auth/login", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("logs in a user and sets a secure session cookie", async () => {
+    mockLoginUser.mockResolvedValue({
+      token: "test-session-token",
+      expiresAt: new Date("2026-11-07T12:00:00.000Z"),
+      user: {
+        id: 1,
+        email: "capy@example.com",
+        name: "Capy Family",
+        emailVerifiedAt: null,
+        createdAt: new Date("2026-10-28T12:00:00.000Z"),
+      },
+    });
+
+    const response = await request(app).post("/api/auth/login").send({
+      email: "capy@example.com",
+      password: "A-long-and-unique-passphrase-2026!",
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({
+      status: "ok",
+      data: {
+        user: {
+          id: 1,
+          email: "capy@example.com",
+          name: "Capy Family",
+        },
+      },
+    });
+
+    expect(response.body.data).not.toHaveProperty("token");
+    expect(response.body.data.user).not.toHaveProperty("passwordHash");
+
+    const cookie = response.headers["set-cookie"];
+
+    expect(cookie).toBeDefined();
+    expect(cookie?.[0]).toContain("capy_session=test-session-token");
+    expect(cookie?.[0]).toContain("HttpOnly");
+    expect(cookie?.[0]).toContain("SameSite=Lax");
+    expect(cookie?.[0]).toContain("Path=/");
+
+    expect(mockLoginUser).toHaveBeenCalledWith({
+      email: "capy@example.com",
+      password: "A-long-and-unique-passphrase-2026!",
+    });
+  });
+
+  it("rejects invalid credentials", async () => {
+    mockLoginUser.mockRejectedValue(
+      new AppError("Invalid email or password.", 401, "INVALID_CREDENTIALS"),
+    );
+
+    const response = await request(app).post("/api/auth/login").send({
+      email: "capy@example.com",
+      password: "Wrong-password-2026!",
+    });
+
+    expect(response.status).toBe(401);
+    expect(response.body.error.code).toBe("INVALID_CREDENTIALS");
+    expect(response.headers["set-cookie"]).toBeUndefined();
+  });
+
+  it("rejects invalid login input", async () => {
+    const response = await request(app).post("/api/auth/login").send({
+      email: "not-an-email",
+      password: "",
+    });
+
+    expect(response.status).toBe(400);
+    expect(response.body.error.code).toBe("VALIDATION_ERROR");
+    expect(mockLoginUser).not.toHaveBeenCalled();
+  });
+});
+
+describe("POST /api/auth/logout", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("revokes the session and clears the session cookie", async () => {
+    mockUpdateMany.mockResolvedValue({ count: 1 });
+
+    const response = await request(app)
+      .post("/api/auth/logout")
+      .set("Cookie", "capy_session=valid-session-token");
+
+    expect(response.status).toBe(200);
+    expect(response.body.status).toBe("ok");
+    expect(mockUpdateMany).toHaveBeenCalledWith({
+      where: {
+        tokenHash: expect.any(String),
+        revokedAt: null,
+      },
+      data: {
+        revokedAt: expect.any(Date),
+      },
+    });
+
+    expect(response.headers["set-cookie"]?.toString()).toContain(
+      "capy_session=",
+    );
+  });
+
+  it("clears the cookie even when no session cookie is present", async () => {
+    const response = await request(app).post("/api/auth/logout");
+
+    expect(response.status).toBe(200);
+    expect(mockUpdateMany).not.toHaveBeenCalled();
+    expect(response.headers["set-cookie"]?.toString()).toContain(
+      "capy_session=",
+    );
+  });
+});
+
+describe("GET /api/auth/me", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("returns the authenticated user's public information", async () => {
+    mockFindUnique.mockResolvedValue({
+      revokedAt: null,
+      expiresAt: new Date(Date.now() + 60_000),
+      user: {
+        id: 1,
+        email: "capy@example.com",
+        name: "Capy Family",
+        emailVerifiedAt: null,
+        createdAt: new Date("2026-10-28T12:00:00.000Z"),
+      },
+    });
+
+    const response = await request(app)
+      .get("/api/auth/me")
+      .set("Cookie", "capy_session=valid-session-token");
+
+    expect(response.status).toBe(200);
+    expect(response.body.data.user).toMatchObject({
+      id: 1,
+      email: "capy@example.com",
+      name: "Capy Family",
+    });
+
+    expect(response.headers["cache-control"]).toBe("no-store");
+    expect(response.body.data.user).not.toHaveProperty("passwordHash");
+  });
+
+  it("rejects requests without a session cookie", async () => {
+    const response = await request(app).get("/api/auth/me");
+
+    expect(response.status).toBe(401);
+    expect(response.body.error.code).toBe("UNAUTHORIZED");
+    expect(mockFindUnique).not.toHaveBeenCalled();
+  });
+
+  it("rejects invalid sessions", async () => {
+    mockFindUnique.mockResolvedValue(null);
+
+    const response = await request(app)
+      .get("/api/auth/me")
+      .set("Cookie", "capy_session=invalid-token");
+
+    expect(response.status).toBe(401);
+  });
+
+  it("rejects expired sessions", async () => {
+    mockFindUnique.mockResolvedValue({
+      revokedAt: null,
+      expiresAt: new Date(Date.now() - 60_000),
+      user: { id: 1, email: "capy@example.com" },
+    });
+
+    const response = await request(app)
+      .get("/api/auth/me")
+      .set("Cookie", "capy_session=expired-token");
+
+    expect(response.status).toBe(401);
+  });
+});
 
 describe("POST /api/auth/register", () => {
   beforeEach(() => {
@@ -28,13 +233,11 @@ describe("POST /api/auth/register", () => {
       createdAt: new Date("2026-10-28T12:00:00.000Z"),
     });
 
-    const response = await request(app)
-      .post("/api/auth/register")
-      .send({
-        email: "capy@example.com",
-        password: "A-long-and-unique-passphrase-2026!",
-        name: "Capy Family",
-      });
+    const response = await request(app).post("/api/auth/register").send({
+      email: "capy@example.com",
+      password: "A-long-and-unique-passphrase-2026!",
+      name: "Capy Family",
+    });
 
     expect(response.status).toBe(201);
     expect(response.body).toMatchObject({
@@ -58,12 +261,10 @@ describe("POST /api/auth/register", () => {
   });
 
   it("rejects invalid registration input", async () => {
-    const response = await request(app)
-      .post("/api/auth/register")
-      .send({
-        email: "not-an-email",
-        password: "short",
-      });
+    const response = await request(app).post("/api/auth/register").send({
+      email: "not-an-email",
+      password: "short",
+    });
 
     expect(response.status).toBe(400);
     expect(response.body.error.code).toBe("VALIDATION_ERROR");
@@ -71,13 +272,11 @@ describe("POST /api/auth/register", () => {
   });
 
   it("rejects unexpected fields", async () => {
-    const response = await request(app)
-      .post("/api/auth/register")
-      .send({
-        email: "capy@example.com",
-        password: "A-long-and-unique-passphrase-2026!",
-        isAdmin: true,
-      });
+    const response = await request(app).post("/api/auth/register").send({
+      email: "capy@example.com",
+      password: "A-long-and-unique-passphrase-2026!",
+      isAdmin: true,
+    });
 
     expect(response.status).toBe(400);
     expect(response.body.error.code).toBe("VALIDATION_ERROR");
@@ -93,12 +292,10 @@ describe("POST /api/auth/register", () => {
       ),
     );
 
-    const response = await request(app)
-      .post("/api/auth/register")
-      .send({
-        email: "capy@example.com",
-        password: "A-long-and-unique-passphrase-2026!",
-      });
+    const response = await request(app).post("/api/auth/register").send({
+      email: "capy@example.com",
+      password: "A-long-and-unique-passphrase-2026!",
+    });
 
     expect(response.status).toBe(409);
     expect(response.body.error.code).toBe("EMAIL_ALREADY_REGISTERED");
@@ -109,12 +306,10 @@ describe("POST /api/auth/register", () => {
       new Error("Sensitive internal database details"),
     );
 
-    const response = await request(app)
-      .post("/api/auth/register")
-      .send({
-        email: "capy@example.com",
-        password: "A-long-and-unique-passphrase-2026!",
-      });
+    const response = await request(app).post("/api/auth/register").send({
+      email: "capy@example.com",
+      password: "A-long-and-unique-passphrase-2026!",
+    });
 
     expect(response.status).toBe(500);
     expect(response.body.error).toEqual({

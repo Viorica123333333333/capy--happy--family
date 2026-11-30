@@ -11,5 +11,8 @@
     "dev": "npm run dev --workspace=apps/web",
     "build": "npm run build --workspace=apps/web",
     "test": "npm run test --workspaces"
+  },
+  "overrides": {
+    "@prisma/config": {}
   }
 }
