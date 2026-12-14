@@ -5,13 +5,19 @@ import app from "./app.js";
 import { AppError } from "./lib/app-error.js";
 import { createRateLimiter } from "./middleware/rate-limiter.js";
 
-const { mockRegisterUser, mockLoginUser, mockFindUnique, mockUpdateMany } =
-  vi.hoisted(() => ({
-    mockRegisterUser: vi.fn(),
-    mockLoginUser: vi.fn(),
-    mockFindUnique: vi.fn(),
-    mockUpdateMany: vi.fn(),
-  }));
+const {
+  mockRegisterUser,
+  mockLoginUser,
+  mockFindUnique,
+  mockUpdateMany,
+  mockTransaction,
+} = vi.hoisted(() => ({
+  mockRegisterUser: vi.fn(),
+  mockLoginUser: vi.fn(),
+  mockFindUnique: vi.fn(),
+  mockUpdateMany: vi.fn(),
+  mockTransaction: vi.fn(),
+}));
 
 vi.mock("./services/auth.service.js", async (importOriginal) => {
   const actual =
@@ -30,6 +36,7 @@ vi.mock("./lib/prisma.js", () => ({
       findUnique: mockFindUnique,
       updateMany: mockUpdateMany,
     },
+    $transaction: mockTransaction,
     $queryRaw: vi.fn(),
   },
 }));
@@ -216,6 +223,97 @@ describe("GET /api/auth/me", () => {
       .set("Cookie", "capy_session=expired-token");
 
     expect(response.status).toBe(401);
+  });
+});
+
+describe("POST /api/families", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+
+    mockFindUnique.mockResolvedValue({
+      revokedAt: null,
+      expiresAt: new Date(Date.now() + 60_000),
+      user: {
+        id: 10,
+        email: "capy@example.com",
+        name: "Capy Family",
+        emailVerifiedAt: null,
+        createdAt: new Date(),
+      },
+    });
+
+    mockTransaction.mockImplementation(
+      async (callback: (transaction: unknown) => unknown) =>
+        callback({
+          family: {
+            create: vi.fn().mockResolvedValue({
+              id: 1,
+              name: "The Capy Family",
+              description: "Our happy family",
+              createdAt: new Date(),
+              updatedAt: new Date(),
+            }),
+          },
+          familyMember: {
+            create: vi.fn().mockResolvedValue({
+              id: 1,
+              role: "OWNER",
+              joinedAt: new Date(),
+            }),
+          },
+        }),
+    );
+  });
+
+  it("creates a family and assigns the authenticated user as OWNER", async () => {
+    const response = await request(app)
+      .post("/api/families")
+      .set("Cookie", "capy_session=valid-session-token")
+      .send({
+        name: "The Capy Family",
+        description: "Our happy family",
+      });
+
+    expect(response.status).toBe(201);
+    expect(response.body.status).toBe("ok");
+    expect(response.body.data.family.name).toBe("The Capy Family");
+    expect(response.body.data.family.membership.role).toBe("OWNER");
+    expect(mockTransaction).toHaveBeenCalledOnce();
+  });
+
+  it("rejects unauthenticated requests", async () => {
+    const response = await request(app).post("/api/families").send({
+      name: "The Capy Family",
+    });
+
+    expect(response.status).toBe(401);
+    expect(response.body.error.code).toBe("UNAUTHORIZED");
+    expect(mockTransaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects invalid family names", async () => {
+    const response = await request(app)
+      .post("/api/families")
+      .set("Cookie", "capy_session=valid-session-token")
+      .send({
+        name: "   ",
+      });
+
+    expect(response.status).toBe(400);
+    expect(mockTransaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects unexpected fields", async () => {
+    const response = await request(app)
+      .post("/api/families")
+      .set("Cookie", "capy_session=valid-session-token")
+      .send({
+        name: "The Capy Family",
+        role: "OWNER",
+      });
+
+    expect(response.status).toBe(400);
+    expect(mockTransaction).not.toHaveBeenCalled();
   });
 });
 

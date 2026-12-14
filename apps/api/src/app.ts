@@ -20,6 +20,8 @@ import { loginSchema } from "./schemas/login.schema.js";
 
 import { SESSION_DURATION_MS } from "./lib/session.js";
 import { requireAuth } from "./middleware/require-auth.js";
+import { familySchema } from "./schemas/family.schema.js";
+import { createFamily } from "./services/family.service.js";
 
 const app = express();
 
@@ -108,6 +110,37 @@ app.get("/api/auth/me", requireAuth, (request, response) => {
     },
   });
 });
+
+app.post(
+  "/api/families",
+  requireAuth,
+  validateBody(familySchema),
+  async (request, response, next) => {
+    try {
+      if (!request.user) {
+        response.status(401).json({
+          status: "error",
+          error: {
+            code: "UNAUTHORIZED",
+            message: "Authentication required.",
+          },
+        });
+        return;
+      }
+
+      const family = await createFamily(request.user.id, request.body);
+
+      response.status(201).json({
+        status: "ok",
+        data: {
+          family,
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
 
 app.post("/api/auth/logout", async (request, response, next) => {
   try {

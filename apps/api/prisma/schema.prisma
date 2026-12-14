@@ -19,6 +19,7 @@ model User {
   sessions                Session[]
   emailVerificationTokens EmailVerificationToken[]
   passwordResetTokens     PasswordResetToken[]
+  familyMemberships       FamilyMember[]
 }
 
 model Session {
@@ -59,4 +60,32 @@ model PasswordResetToken {
 
   @@index([userId, expiresAt])
   @@index([expiresAt])
+}
+model Family {
+  id          Int            @id @default(autoincrement())
+  name        String         @db.VarChar(100)
+  description String?        @db.VarChar(500)
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+
+  members     FamilyMember[]
+}
+model FamilyMember {
+  id        Int      @id @default(autoincrement())
+  familyId  Int
+  userId    Int
+  role      FamilyRole @default(MEMBER)
+  joinedAt  DateTime @default(now())
+
+  family    Family   @relation(fields: [familyId], references: [id], onDelete: Cascade)
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([familyId, userId])
+  @@index([userId])
+  @@index([familyId, role])
+}
+enum FamilyRole {
+  OWNER
+  ADMIN
+  MEMBER
 }
